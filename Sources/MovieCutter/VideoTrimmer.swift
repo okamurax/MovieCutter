@@ -65,10 +65,22 @@ enum VideoTrimmer {
         // 出力が 4GB を超えると AVAssetExportSession のパススルーは -16364 で失敗する
         // （MP4/MOV マルチプレクサの 32bit 制限）。ffmpeg の stream copy は 64bit
         // atom を書けるため 4GB 超でも切り出せる。ffmpeg があれば優先して使う。
-        if let ffmpeg = ffmpegPath() {
-            try await runFFmpeg(ffmpeg, source: sourceURL, start: start, end: end, output: outputURL)
-        } else {
-            try await runAVExport(source: sourceURL, start: start, end: end, output: outputURL)
+        //
+        // 書き出し中は同じフォルダの隠しファイル (先頭に .、拡張子はそのまま) に書き、書き終えてから本来の名前に変える。
+        // フォルダを見ているアプリ (DownloadsShelf など) は名前が付いた時に 1 度だけ読むので、直接書くと
+        // 書き始めの中途半端な大きさ・壊れたサムネイルを拾ったまま残ってしまうため
+        let partURL = outputURL.deletingLastPathComponent().appendingPathComponent("." + outputURL.lastPathComponent)
+        try? FileManager.default.removeItem(at: partURL)
+        do {
+            if let ffmpeg = ffmpegPath() {
+                try await runFFmpeg(ffmpeg, source: sourceURL, start: start, end: end, output: partURL)
+            } else {
+                try await runAVExport(source: sourceURL, start: start, end: end, output: partURL)
+            }
+            try FileManager.default.moveItem(at: partURL, to: outputURL)
+        } catch {
+            try? FileManager.default.removeItem(at: partURL)
+            throw error
         }
     }
 
