@@ -103,6 +103,8 @@ struct CutterView: View {
                     .lineLimit(3)
             }
         }
+        // 画面のどこでスクロールしても音量を変える (下へで大きく)
+        .background(ScrollWheelCatcher { delta in setVolume(volume + delta) })
         .onAppear {
             load()
             installKeyMonitor()
@@ -151,14 +153,20 @@ struct CutterView: View {
                         .truncationMode(.tail)
                 }
                 Spacer()
+                if isExporting {
+                    ProgressView().controlSize(.small)
+                }
                 Button {
-                    export()
+                    export(ranges: cutOutRanges)
                 } label: {
-                    if isExporting {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("書き出す", systemImage: "square.and.arrow.down")
-                    }
+                    Label("範囲を消して書き出す", systemImage: "scissors")
+                }
+                .disabled(isExporting || isAnalyzing || endTime <= startTime || cutOutRanges.isEmpty)
+                .help("開始〜終了を消し、前後をつないで書き出す")
+                Button {
+                    export(ranges: [(startTime, endTime)])
+                } label: {
+                    Label("書き出す", systemImage: "square.and.arrow.down")
                 }
                 .disabled(isExporting || isAnalyzing || endTime <= startTime)
                 .keyboardShortcut("s", modifiers: .command)
@@ -179,17 +187,16 @@ struct CutterView: View {
             }
             .buttonStyle(.borderless)
             .help(isMuted ? "消音を解除" : "消音")
-            Slider(value: Binding(
-                get: { volume },
-                set: { v in
-                    volume = v
-                    player?.volume = Float(v)
-                    if isMuted { isMuted = false; player?.isMuted = false }   // 音量を動かしたら消音を解く
-                }
-            ), in: 0...1)
+            Slider(value: Binding(get: { volume }, set: { setVolume($0) }), in: 0...1)
             .frame(width: 80)
             .controlSize(.small)
         }
+    }
+
+    private func setVolume(_ v: Double) {
+        volume = min(max(v, 0), 1)
+        player?.volume = Float(volume)
+        if isMuted { isMuted = false; player?.isMuted = false }   // 音量を動かしたら消音を解く
     }
 
     /// スライダー＋前後キーフレーム移動ボタンの1行。選択中のエッジはハイライトする。
@@ -386,7 +393,17 @@ struct CutterView: View {
 
     // MARK: - Export
 
-    private func export() {
+    /// 「範囲を消して書き出す」で残す部分: 先頭〜開始位置と、終了位置〜末尾。
+    /// 開始が最初のキーフレーム (＝先頭) なら前側は無し、終了が末尾なら後ろ側は無し
+    private var cutOutRanges: [(start: Double, end: Double)] {
+        var ranges: [(start: Double, end: Double)] = []
+        if startTime > (keyframeTimes.first ?? 0) + 0.001 { ranges.append((0, startTime)) }
+        if endTime < duration - 0.001 { ranges.append((endTime, duration)) }
+        return ranges
+    }
+
+    /// ranges (秒・昇順) を順につないで書き出す。範囲が 1 つなら単純な切り出し
+    private func export(ranges: [(start: Double, end: Double)]) {
         // 保存ダイアログなし。元と同じフォルダ・同じ名前に "_" を足して自動書き出し。
         let outputURL = VideoTrimmer.outputURL(for: url)
 
@@ -395,12 +412,7 @@ struct CutterView: View {
 
         Task {
             do {
-                try await VideoTrimmer.trim(
-                    sourceURL: url,
-                    start: startTime,
-                    end: endTime,
-                    outputURL: outputURL
-                )
+                try await VideoTrimmer.export(sourceURL: url, ranges: ranges, outputURL: outputURL)
                 await MainActor.run {
                     isExporting = false
                     isError = false
@@ -425,6 +437,45 @@ struct CutterView: View {
         let secs = (totalMillis % 60000) / 1000
         let millis = totalMillis % 1000
         return String(format: "%02d:%02d.%03d", minutes, secs, millis)
+    }
+}
+
+/// 自分の範囲の上で起きたスクロールを、音量の増減 (下へで +) にして渡す。
+/// クリックは素通しさせたいので、ビューで受けずに窓のスクロールを横から見て位置で判定する
+private struct ScrollWheelCatcher: NSViewRepresentable {
+    let onScroll: (Double) -> Void
+
+    func makeNSView(context: Context) -> CatcherView { CatcherView() }
+    func updateNSView(_ view: CatcherView, context: Context) { view.onScroll = onScroll }
+    static func dismantleNSView(_ view: CatcherView, coordinator: ()) { view.stop() }
+
+    final class CatcherView: NSView {
+        var onScroll: ((Double) -> Void)?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, event.window === self.window,
+                      self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+                // 「ナチュラルなスクロール」の設定によらず、指・ホイールを下へ動かしたら大きくする (使ってみて上へ＝大きくの逆を選んだ)
+                var dy = -Double(event.scrollingDeltaY)
+                if event.isDirectionInvertedFromDevice { dy = -dy }
+                // トラックパッドは細かい量が続けて来るので小さく、ホイールは 1 目盛り 2%
+                let step = event.hasPreciseScrollingDeltas ? dy * 0.002 : dy * 0.02
+                if step != 0 { self.onScroll?(step) }
+                return nil
+            }
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
     }
 }
 

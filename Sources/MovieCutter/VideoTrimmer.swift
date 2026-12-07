@@ -49,14 +49,10 @@ enum VideoTrimmer {
         return candidate
     }
 
-    /// 指定した時間範囲で動画を再エンコードなしで書き出す。
-    /// - Parameters:
-    ///   - sourceURL: 元動画のURL
-    ///   - start: 開始時間（秒）
-    ///   - end: 終了時間（秒）
-    ///   - outputURL: 書き出し先URL
-    static func trim(sourceURL: URL, start: Double, end: Double, outputURL: URL) async throws {
-        guard end > start else { throw TrimError.invalidRange }
+    /// 複数の時間範囲 (秒・昇順) を順につないで、再エンコードなしで書き出す。
+    /// 範囲の切れ目はキーフレームにしておくこと (間のフレームを作り直さないので、キーフレーム以外から始めると映像が崩れる)
+    static func export(sourceURL: URL, ranges: [(start: Double, end: Double)], outputURL: URL) async throws {
+        guard !ranges.isEmpty, ranges.allSatisfy({ $0.end > $0.start }) else { throw TrimError.invalidRange }
 
         if FileManager.default.fileExists(atPath: outputURL.path) {
             try? FileManager.default.removeItem(at: outputURL)
@@ -73,9 +69,9 @@ enum VideoTrimmer {
         try? FileManager.default.removeItem(at: partURL)
         do {
             if let ffmpeg = ffmpegPath() {
-                try await runFFmpeg(ffmpeg, source: sourceURL, start: start, end: end, output: partURL)
+                try await runFFmpeg(ffmpeg, source: sourceURL, ranges: ranges, output: partURL)
             } else {
-                try await runAVExport(source: sourceURL, start: start, end: end, output: partURL)
+                try await runAVExport(source: sourceURL, ranges: ranges, output: partURL)
             }
             try FileManager.default.moveItem(at: partURL, to: outputURL)
         } catch {
@@ -98,8 +94,52 @@ enum VideoTrimmer {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    /// ffmpeg で [start, end] を stream copy で切り出す。
-    private static func runFFmpeg(_ ffmpeg: String, source: URL, start: Double, end: Double, output: URL) async throws {
+    /// ffmpeg で範囲を stream copy で切り出す。範囲が複数なら、範囲ごとに一時ファイルへ切り出してから concat でつなぐ。
+    /// (1 回で同じファイルの複数範囲を concat の inpoint / outpoint で取ると、B フレームのある動画でつなぎ目のフレームが
+    /// 重複・欠落した。2 段にすると書き込みが倍になるが、再エンコードなしなので 1.4GB で 1.3 秒程度)
+    private static func runFFmpeg(_ ffmpeg: String, source: URL, ranges: [(start: Double, end: Double)], output: URL) async throws {
+        if ranges.count == 1 {
+            try await runFFmpeg(ffmpeg, arguments: cutArguments(source: source, range: ranges[0], output: output))
+            return
+        }
+
+        // 一時ファイルは出力と同じフォルダの隠しファイル (output はすでに隠しファイル名)
+        let dir = output.deletingLastPathComponent()
+        let parts = ranges.indices.map { dir.appendingPathComponent(output.deletingPathExtension().lastPathComponent + ".part\($0)." + output.pathExtension) }
+        let listURL = FileManager.default.temporaryDirectory.appendingPathComponent("moviecutter-concat-\(UUID().uuidString).txt")
+        defer {
+            for part in parts { try? FileManager.default.removeItem(at: part) }
+            try? FileManager.default.removeItem(at: listURL)
+        }
+
+        for (range, part) in zip(ranges, parts) {
+            try await runFFmpeg(ffmpeg, arguments: cutArguments(source: source, range: range, output: part))
+        }
+        let list = parts.map { "file '" + $0.path.replacingOccurrences(of: "'", with: "'\\''") + "'\n" }.joined()
+        try list.write(to: listURL, atomically: true, encoding: .utf8)
+        try await runFFmpeg(ffmpeg, arguments: [
+            "-y", "-f", "concat", "-safe", "0", "-i", listURL.path,
+            "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+            output.path,
+        ])
+    }
+
+    /// 1 つの範囲を stream copy で切り出す ffmpeg の引数。
+    private static func cutArguments(source: URL, range: (start: Double, end: Double), output: URL) -> [String] {
+        [
+            "-y",
+            "-ss", String(format: "%.6f", range.start),   // 入力側シーク（キーフレーム精度・高速）
+            "-i", source.path,
+            "-t", String(format: "%.6f", range.end - range.start),
+            "-map", "0:v?", "-map", "0:a?",          // 映像・音声のみ（あれば）コピー
+            "-c", "copy",                            // 再エンコードなし
+            "-avoid_negative_ts", "make_zero",
+            output.path,
+        ]
+    }
+
+    /// ffmpeg を 1 回実行する。
+    private static func runFFmpeg(_ ffmpeg: String, arguments: [String]) async throws {
         // 進捗ログ（stderr）でパイプが詰まらないよう、一時ファイルへ流す。
         let logURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("moviecutter-ffmpeg-\(UUID().uuidString).log")
@@ -108,16 +148,7 @@ enum VideoTrimmer {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: ffmpeg)
-        proc.arguments = [
-            "-y",
-            "-ss", String(format: "%.6f", start),   // 入力側シーク（キーフレーム精度・高速）
-            "-i", source.path,
-            "-t", String(format: "%.6f", end - start),
-            "-map", "0:v?", "-map", "0:a?",          // 映像・音声のみ（あれば）コピー
-            "-c", "copy",                            // 再エンコードなし
-            "-avoid_negative_ts", "make_zero",
-            output.path,
-        ]
+        proc.arguments = arguments
         proc.standardError = logHandle
         proc.standardOutput = logHandle
 
@@ -148,22 +179,41 @@ enum VideoTrimmer {
 
     // MARK: - AVAssetExportSession（ffmpeg 不在時のフォールバック・4GB 未満のみ）
 
-    private static func runAVExport(source: URL, start: Double, end: Double, output: URL) async throws {
+    private static func runAVExport(source: URL, ranges: [(start: Double, end: Double)], output: URL) async throws {
         let asset = AVURLAsset(url: source)
+        let timescale: CMTimeScale = 600
+        func timeRange(_ r: (start: Double, end: Double)) -> CMTimeRange {
+            CMTimeRange(start: CMTime(seconds: r.start, preferredTimescale: timescale),
+                        end: CMTime(seconds: r.end, preferredTimescale: timescale))
+        }
+
+        // 範囲が複数なら、各範囲を順に並べた合成を作って丸ごと書き出す (これもパススルーで再エンコードなし)
+        let exportAsset: AVAsset
+        if ranges.count == 1 {
+            exportAsset = asset
+        } else {
+            let composition = AVMutableComposition()
+            var cursor = CMTime.zero
+            for r in ranges {
+                let range = timeRange(r)
+                try await composition.insertTimeRange(range, of: asset, at: cursor)
+                cursor = cursor + range.duration
+            }
+            exportAsset = composition
+        }
+
         guard let exportSession = AVAssetExportSession(
-            asset: asset,
+            asset: exportAsset,
             presetName: AVAssetExportPresetPassthrough
         ) else {
             throw TrimError.noExportSession
         }
 
-        let timescale: CMTimeScale = 600
         exportSession.outputURL = output
         exportSession.outputFileType = fileType(for: output)
-        exportSession.timeRange = CMTimeRange(
-            start: CMTime(seconds: start, preferredTimescale: timescale),
-            end: CMTime(seconds: end, preferredTimescale: timescale)
-        )
+        if ranges.count == 1 {
+            exportSession.timeRange = timeRange(ranges[0])
+        }
 
         await exportSession.export()
 
