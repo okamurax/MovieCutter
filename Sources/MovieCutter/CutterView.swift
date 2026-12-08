@@ -12,6 +12,8 @@ struct CutterView: View {
     let url: URL
     /// ← → ↑ ↓ と Space を受け取ってよいか。MovieCutter の窓では常に受け取る。
     /// DownloadsShelf では、この画面をクリックして入力先にしている時だけ受け取る (一覧の矢印キー移動と取り合わないため)
+    /// 「書き出す」のショートカット。MovieCutter の窓では ⌘S。DownloadsShelf は nil (SwiftUI のショートカットは窓全体に効くため)
+    var exportShortcut: KeyboardShortcut? = KeyboardShortcut("s", modifiers: .command)
     var acceptsKeys: () -> Bool = { true }
 
     @State private var player: AVPlayer?
@@ -22,6 +24,7 @@ struct CutterView: View {
     // カットはキーフレーム単位。ここに解析したキーフレーム時刻（秒）が入る。
     @State private var keyframeTimes: [Double] = []
     @State private var isAnalyzing = true
+    @State private var loadTask: Task<Void, Never>?   // 画面が消えたら取り消す (動画を次々選んだ時に全ファイル走査が積み上がらないように)
 
     @State private var isExporting = false
     @State private var statusMessage: String?
@@ -112,6 +115,7 @@ struct CutterView: View {
         .onDisappear {
             // 別のファイルを選んだ・窓を閉じた時に音が鳴り続けないよう止める
             player?.pause()
+            loadTask?.cancel()
             teardownPlaybackObservers()
             if let keyMonitor {
                 NSEvent.removeMonitor(keyMonitor)
@@ -169,7 +173,7 @@ struct CutterView: View {
                     Label("書き出す", systemImage: "square.and.arrow.down")
                 }
                 .disabled(isExporting || isAnalyzing || endTime <= startTime)
-                .keyboardShortcut("s", modifiers: .command)
+                .keyboardShortcut(exportShortcut)
             }
             .padding(.top, 2)
         }
@@ -241,9 +245,10 @@ struct CutterView: View {
         player = newPlayer
         installRangeObserver(on: newPlayer)
 
-        Task {
+        loadTask = Task {
             let seconds = await VideoTrimmer.duration(of: url)
             let keyframes = await VideoTrimmer.keyframeTimes(of: url)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 duration = seconds
                 keyframeTimes = keyframes

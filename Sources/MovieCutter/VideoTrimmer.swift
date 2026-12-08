@@ -268,6 +268,7 @@ enum VideoTrimmer {
 
         var times: [Double] = []
         while let sample = output.copyNextSampleBuffer() {
+            if Task.isCancelled { reader.cancelReading(); return [] }   // 全サンプルを読むので、途中で止められるように
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             if isSyncSample(sample), pts.isValid {
                 times.append(CMTimeGetSeconds(pts))
