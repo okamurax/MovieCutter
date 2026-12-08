@@ -12,8 +12,6 @@ struct CutterView: View {
     let url: URL
     /// ← → ↑ ↓ と Space を受け取ってよいか。MovieCutter の窓では常に受け取る。
     /// DownloadsShelf では、この画面をクリックして入力先にしている時だけ受け取る (一覧の矢印キー移動と取り合わないため)
-    /// 「書き出す」のショートカット。MovieCutter の窓では ⌘S。DownloadsShelf は nil (SwiftUI のショートカットは窓全体に効くため)
-    var exportShortcut: KeyboardShortcut? = KeyboardShortcut("s", modifiers: .command)
     var acceptsKeys: () -> Bool = { true }
 
     @State private var player: AVPlayer?
@@ -173,7 +171,6 @@ struct CutterView: View {
                     Label("書き出す", systemImage: "square.and.arrow.down")
                 }
                 .disabled(isExporting || isAnalyzing || endTime <= startTime)
-                .keyboardShortcut(exportShortcut)
             }
             .padding(.top, 2)
         }
@@ -320,7 +317,7 @@ struct CutterView: View {
     /// ← → ↑ ↓ と Space を横取りして操作する。acceptsKeys が false の間は素通しする。
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // 修飾キー付き（⌘S など）は既存のショートカットに任せる
+            // 修飾キー付き (⌘Q など) はアプリのメニューに任せる
             guard acceptsKeys(), !event.modifierFlags.contains(.command) else { return event }
 
             switch event.keyCode {
